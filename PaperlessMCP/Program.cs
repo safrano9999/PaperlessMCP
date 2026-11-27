@@ -69,6 +69,11 @@ else
         });
     }
 
+    app.MapMethods("/", new[] { "GET", "HEAD" }, () =>
+        Results.File(Path.Combine(app.Environment.WebRootPath, "index.html"), "text/html; charset=utf-8"));
+    app.MapMethods("/favicon.svg", new[] { "GET", "HEAD" }, () =>
+        Results.File(Path.Combine(app.Environment.WebRootPath, "favicon.svg"), "image/svg+xml"));
+
     app.MapMcp("/mcp");
 
     app.Logger.LogInformation("PaperlessMCP server starting on port {Port} with infinite session timeout", port);
