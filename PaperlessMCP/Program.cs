@@ -3,6 +3,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using ModelContextProtocol.Server;
+using ModelContextProtocol.Protocol;
 using PaperlessMCP.Client;
 using PaperlessMCP.Configuration;
 using PaperlessMCP.Utils;
@@ -24,7 +25,7 @@ if (useStdio)
     });
 
     builder.Services
-        .AddMcpServer()
+        .AddMcpServer(ConfigureServerInfo)
         .WithStdioServerTransport()
         .WithToolsFromAssembly();
 
@@ -38,7 +39,7 @@ else
     ConfigureServices(builder.Services, builder.Configuration);
 
     builder.Services
-        .AddMcpServer()
+        .AddMcpServer(ConfigureServerInfo)
         .WithHttpTransport(options =>
         {
             // Disable idle timeout completely - sessions should never be killed due to inactivity
@@ -80,6 +81,21 @@ else
     app.Logger.LogInformation("MCP endpoint available at: http://localhost:{Port}/mcp", port);
 
     await app.RunAsync($"http://0.0.0.0:{port}");
+}
+
+static void ConfigureServerInfo(McpServerOptions options)
+{
+    var assembly = typeof(PaperlessClient).Assembly;
+    var identity = assembly.GetName();
+    using var stream = assembly.GetManifestResourceStream("PaperlessMCP.ServerIcon")!;
+    using var icon = new MemoryStream();
+    stream.CopyTo(icon);
+    options.ServerInfo = new Implementation
+    {
+        Name = identity.Name!,
+        Version = identity.Version!.ToString(),
+        Icons = [new Icon { Source = "data:image/png;base64," + Convert.ToBase64String(icon.ToArray()), MimeType = "image/png" }]
+    };
 }
 
 bool GetBool(IConfiguration configuration, string key, string environmentVariable, bool defaultValue)
