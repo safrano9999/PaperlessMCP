@@ -36,15 +36,16 @@ Everything. Full CRUD on every entity type:
 | "Who sends me the most documents?" | Lists correspondents by document count |
 | "Set up a storage path for legal documents" | Creates organized folder structure |
 
-**43 tools** covering:
+Tools covering:
 - **Documents** — search, upload, download, update, delete, bulk operations, OCR reprocessing
 - **Tags** — full CRUD with colors, matching rules, and hierarchical parents
 - **Correspondents** — track who sends you stuff
 - **Document Types** — classify invoices, receipts, contracts, whatever
 - **Storage Paths** — organize files with smart templates
 - **Custom Fields** — add your own metadata (dates, amounts, URLs, etc.)
+- **Workflows** — inspect and change triggers and actions
 
-All destructive operations require explicit confirmation. Bulk operations default to dry-run mode, so AI can't nuke your archive by accident.
+Delete tools require explicit confirmation. Bulk operations default to dry-run mode, so AI can't nuke your archive by accident.
 
 ---
 
@@ -78,6 +79,8 @@ All destructive operations require explicit confirmation. Bulk operations defaul
 
 2. **An MCP-compatible AI** (Claude Desktop, or anything speaking the protocol)
 
+PaperlessMCP requests Paperless API version 9. CI runs live API tests against Paperless-ngx 2.20.14 and 3.5.1, covering the version still used in our cluster and the current 3.x release.
+
 ### Option 1: Docker (Recommended)
 
 The fastest path from zero to talking to your documents.
@@ -96,6 +99,8 @@ docker run -d \
 ```
 
 > **Grab the version from the badge above.** The release pipeline also publishes `latest`, but pinning a versioned tag gives you a [reproducible deployment](https://vsupalov.com/docker-latest-tag/).
+
+Published images support `linux/amd64` and `linux/arm64`; Docker selects the matching variant for your host.
 
 Connect your MCP client to `http://localhost:5000/mcp` and start talking to your documents.
 
@@ -224,18 +229,19 @@ Requires [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0).
 
 ## The Full Toolbox
 
-43 tools, organized by what they touch. Every entity supports full CRUD.
+Tools organized by what they touch.
 
 <details>
 <summary><strong>Documents</strong> — the main event</summary>
 
 | Tool | What it does |
 |------|--------------|
-| `paperless_documents_search` | Find documents with full-text search and filters |
-| `paperless_documents_get` | Get a document by ID with all metadata |
+| `paperless_documents_search` | Find documents with full-text search and filters; `fullPerms=true` includes permission grants |
+| `paperless_documents_get` | Get a document by ID with all metadata; `fullPerms=true` includes permission grants |
 | `paperless_documents_upload` | Upload a document (base64) |
 | `paperless_documents_upload_from_path` | Upload from a file path |
-| `paperless_documents_update` | Update title, tags, correspondent, etc. |
+| `paperless_documents_update` | Update title, tags, correspondent, document type, or `storagePath` ID (`-1` clears the path) |
+| `paperless_documents_set_permissions` | Set owner or selected user/group view and change grants |
 | `paperless_documents_delete` | Delete a document (requires confirmation) |
 | `paperless_documents_bulk_update` | Update multiple documents at once |
 | `paperless_documents_download` | Get download, preview and thumbnail URLs; optionally inline tiny files as base64 |
@@ -243,6 +249,10 @@ Requires [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0).
 | `paperless_documents_preview` | Get preview URL |
 | `paperless_documents_thumbnail` | Get thumbnail URL |
 | `paperless_documents_reprocess` | Re-run OCR on a document |
+
+For bulk custom fields, use `operation="modify_custom_fields"` and `customFields={"add_custom_fields":{"5":"value"},"remove_custom_fields":[6]}`. The existing dry-run and `confirm` rules still apply.
+
+Permission lists omitted from `paperless_documents_set_permissions` stay unchanged. Pass `[]` to clear a selected list. Use `paperless_documents_get` with `fullPerms=true` to check results.
 
 </details>
 
@@ -312,7 +322,34 @@ Requires [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0).
 | `paperless_custom_fields_create` | Create a field (string, date, number, monetary, etc.) |
 | `paperless_custom_fields_update` | Update a field definition |
 | `paperless_custom_fields_delete` | Delete a field |
-| `paperless_custom_fields_assign` | Assign a field value to a document |
+| `paperless_custom_fields_assign` | Queue a field value assignment without changing other fields |
+
+</details>
+
+<details>
+<summary><strong>Workflows</strong> — automate document handling</summary>
+
+| Tool | What it does |
+|------|--------------|
+| `paperless_workflows_list` | List workflows with triggers and actions |
+| `paperless_workflows_get` | Get one workflow and its full rules |
+| `paperless_workflows_create` | Create a workflow; disabled by default |
+| `paperless_workflows_update` | Change name, order, enabled state, triggers, or actions |
+| `paperless_workflows_delete` | Delete after `confirm=true` |
+
+Create takes `name`, `triggers`, and `actions`. Example: `triggers=[{"type":3}]` (document updated) and `actions=[{"type":1,"assign_storage_path":5}]` (assign storage path ID 5). Paperless validates trigger and action fields. A workflow starts disabled; review its rules before setting `enabled=true`.
+
+On update, omitted fields remain unchanged. Supplying `triggers` or `actions` replaces that entire array. Read the current workflow first and include IDs of entries you want to retain.
+
+</details>
+
+<details>
+<summary><strong>Users &amp; Groups</strong> — find IDs for document permissions</summary>
+
+| Tool | What it does |
+|------|--------------|
+| `paperless_users_list` | List visible users with IDs, usernames, and display names |
+| `paperless_groups_list` | List visible groups with IDs and names |
 
 </details>
 
@@ -337,10 +374,16 @@ Environment variables. That's it. No config files to manage.
 | `PAPERLESS_BASE_URL` | Yes | — | Your Paperless-ngx URL |
 | `PAPERLESS_API_TOKEN` | Yes | — | API token for authentication |
 | `MCP_PORT` | | `5000` | Port for Streamable HTTP mode |
+| `MCP_STATELESS` | | `false` | Serve each HTTP request without a stored MCP session. Stale `Mcp-Session-Id` headers are ignored so clients can continue after a server restart |
 | `MCP_RELAX_ACCEPT_HEADER` | | `false` | Normalize `/mcp` POST `Accept` headers for clients that cannot send both Streamable HTTP media types |
+| `MCP_TOOL_ALLOWLIST` | | All tools | Comma-separated exact tool names advertised in `tools/list`. Limits tool definitions sent to small local models. Invalid names return a clear error on discovery |
 | `MAX_PAGE_SIZE` | | `100` | Upper bound for paginated Paperless-ngx requests made by this server |
 | `HTTP_TIMEOUT_SECONDS` | | `30` | Timeout for requests to Paperless-ngx. Raise it if large full-text searches time out |
 | `PAPERLESS_OUTBOX_DIR` | | `/home/mcp/outbox` | Directory `paperless_documents_export_to_outbox` writes into. Mount it as a shared volume or the exports are unreachable outside the container |
+| `MAX_INLINE_BASE64_BYTES` | | `12288` | Upper bound (in bytes) on the file size `paperless_documents_download` will inline as base64 when `returnBase64=true`. Kept small by default because base64 inflates the payload by ~4/3 and it must fit the model's tool-output budget; raise it if your client can handle larger inline files, or keep using `paperless_documents_export_to_outbox` for big files |
+| `PAPERLESS_MCP_MAX_INLINE_MB` | | — | Optional MiB limit for inline downloads (for example, `32` means 32 MiB). Valid positive values override `MAX_INLINE_BASE64_BYTES`; absent, invalid, or overflowing values leave the byte setting in effect |
+
+The server supports MCP `2026-07-28` over stdio and HTTP and still accepts older `2025-11-25` clients. By default, older HTTP clients retain sessions while newer clients use stateless requests.
 
 Aliases supported: `PAPERLESS_URL` and `PAPERLESS_TOKEN` also work if that's your style, and `OUTBOX_DIR` is accepted for `PAPERLESS_OUTBOX_DIR`.
 
@@ -382,6 +425,8 @@ Two things to know before you rely on it:
 ### LocalAI Compatibility
 
 Streamable HTTP clients are expected to send `Accept: application/json, text/event-stream` on `/mcp` POST requests. Some clients cannot configure that header. Set `MCP_RELAX_ACCEPT_HEADER=true` to have PaperlessMCP normalize missing or incomplete `Accept` headers before the MCP SDK handles the request.
+
+For Open WebUI with a small Ollama model, use native function calling and expose only tools needed for a chat. For correspondent lookup, set `MCP_TOOL_ALLOWLIST=paperless_correspondents_list,paperless_correspondents_get` on PaperlessMCP, then restart the server and reconnect Open WebUI. This reduces tool schemas sent to the model; it does not reduce result data. Keep `pageSize` modest (for example, 10 or 15) and raise Ollama's context window only if the selected model and available memory can support it. Tool selection and model speed also depend on Open WebUI and Ollama, so the reported 40,000-token prompt cannot be attributed to correspondent results alone.
 
 ---
 

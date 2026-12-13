@@ -337,6 +337,40 @@ public class DocumentToolsTests : IDisposable
     }
 
     [Fact]
+    public async Task Get_WithFullPerms_ExposesViewAndChangeGrants()
+    {
+        _factory.SetupGet("api/documents/1/?full_perms=true",
+            """{"id":1,"title":"Invoice","owner":2,"permissions":{"view":{"users":[2],"groups":[3]},"change":{"users":[],"groups":[4]}}}""");
+
+        var result = await DocumentTools.Get(_factory.Client, 1, fullPerms: true);
+
+        using var json = JsonDocument.Parse(result);
+        var document = json.RootElement.GetProperty("result");
+        document.GetProperty("owner").GetInt32().Should().Be(2);
+        document.GetProperty("permissions").GetProperty("view").GetProperty("groups")[0]
+            .GetInt32().Should().Be(3);
+        document.GetProperty("permissions").GetProperty("change").GetProperty("groups")[0]
+            .GetInt32().Should().Be(4);
+    }
+
+    [Fact]
+    public async Task Search_WithFullPerms_ExposesGrantsInSummaries()
+    {
+        _factory.MockHandler
+            .When(HttpMethod.Get, "https://paperless.example.com/api/documents/?page=1&page_size=25&full_perms=true")
+            .Respond("application/json",
+                """{"count":1,"results":[{"id":1,"title":"Invoice","owner":2,"permissions":{"view":{"users":[2],"groups":[3]},"change":{"users":[],"groups":[]}}}]}""");
+
+        var result = await DocumentTools.Search(_factory.Client, fullPerms: true);
+
+        using var json = JsonDocument.Parse(result);
+        var document = json.RootElement.GetProperty("result")[0];
+        document.GetProperty("owner").GetInt32().Should().Be(2);
+        document.GetProperty("permissions").GetProperty("view").GetProperty("groups")[0]
+            .GetInt32().Should().Be(3);
+    }
+
+    [Fact]
     public async Task Get_WhenDocumentNotFound_ReturnsError()
     {
         // Arrange
@@ -816,6 +850,36 @@ public class DocumentToolsTests : IDisposable
         Convert.FromBase64String(res.GetProperty("content_base64").GetString()!).Should().Equal(FakePdfBytes);
     }
 
+    [Theory]
+    [InlineData(20 * 1024, true)]
+    [InlineData(0, false)]
+    [InlineData(-1, false)]
+    public async Task Download_WithReturnBase64_UsesConfiguredLimit(int configuredLimit, bool expectedSuccess)
+    {
+        _factory.Options.MaxInlineBase64Bytes = configuredLimit;
+        _factory.SetupGet("api/documents/1/", TestFixtures.Documents.CreateDocumentJson(1, "Test Doc"));
+        SetupDownloadBytes(1, new byte[13 * 1024]);
+
+        var result = await DocumentTools.Download(_factory.Client, 1, returnBase64: true);
+
+        var response = JsonDocument.Parse(result).RootElement;
+        response.GetProperty("ok").GetBoolean().Should().Be(expectedSuccess);
+        if (!expectedSuccess)
+            response.GetProperty("error").GetProperty("code").GetString().Should().Be("VALIDATION");
+    }
+
+    [Fact]
+    public async Task Download_WithReturnBase64_MaxIntLimit_DoesNotOverflow()
+    {
+        _factory.Options.MaxInlineBase64Bytes = int.MaxValue;
+        _factory.SetupGet("api/documents/1/", TestFixtures.Documents.CreateDocumentJson(1, "Test Doc"));
+        SetupDownloadBytes(1, FakePdfBytes);
+
+        var result = await DocumentTools.Download(_factory.Client, 1, returnBase64: true);
+
+        JsonDocument.Parse(result).RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+    }
+
     [Fact]
     public async Task Download_WithReturnBase64_WhenTooLarge_ReturnsValidationError()
     {
@@ -968,6 +1032,90 @@ public class DocumentToolsTests : IDisposable
         json.RootElement.GetProperty("result").GetProperty("title").GetString().Should().Be("Updated Title");
     }
 
+    [Theory]
+    [InlineData(5)]
+    [InlineData(-1)]
+    public async Task Update_WithStoragePath_SetsOrClearsPath(int storagePath)
+    {
+        _factory.MockHandler
+            .When(HttpMethod.Patch, "https://paperless.example.com/api/documents/1/")
+            .WithJsonContent<JsonElement>(body => storagePath == -1
+                ? body.GetProperty("storage_path").ValueKind == JsonValueKind.Null
+                : body.GetProperty("storage_path").GetInt32() == storagePath)
+            .Respond("application/json", TestFixtures.Documents.CreateDocumentJson(1, "Invoice"));
+
+        using var json = JsonDocument.Parse(await DocumentTools.Update(_factory.Client, 1, storagePath: storagePath));
+
+        json.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData("[19]", new[] { 19 })]
+    [InlineData("\"19,20\"", new[] { 19, 20 })]
+    [InlineData("[]", new int[0])]
+    public async Task Update_WithTags_SendsAndReturnsRequestedTagIds(string tagsJson, int[] expectedTags)
+    {
+        string? requestBody = null;
+        _factory.MockHandler
+            .When(HttpMethod.Patch, "https://paperless.example.com/api/documents/1/")
+            .With(request =>
+            {
+                requestBody = request.Content?.ReadAsStringAsync().GetAwaiter().GetResult();
+                return true;
+            })
+            .Respond("application/json", JsonSerializer.Serialize(
+                TestFixtures.Documents.CreateDocument() with { Tags = expectedTags.ToList() }));
+
+        var tags = JsonDocument.Parse(tagsJson).RootElement.Clone();
+        var result = await DocumentTools.Update(_factory.Client, 1, tags: tags);
+
+        requestBody.Should().NotBeNull();
+        JsonDocument.Parse(requestBody!).RootElement.GetProperty("tags").EnumerateArray()
+            .Select(tag => tag.GetInt32()).Should().Equal(expectedTags);
+        var response = JsonDocument.Parse(result).RootElement;
+        response.GetProperty("ok").GetBoolean().Should().BeTrue();
+        response.GetProperty("result").GetProperty("tags").EnumerateArray()
+            .Select(tag => tag.GetInt32()).Should().Equal(expectedTags);
+    }
+
+    [Theory]
+    [InlineData("\"[19]\"")]
+    [InlineData("\"19,bad\"")]
+    [InlineData("[\"19\"]")]
+    public async Task Update_WithInvalidTags_ReturnsValidationErrorWithoutPatching(string tagsJson)
+    {
+        var patch = _factory.MockHandler.When(HttpMethod.Patch, "https://paperless.example.com/api/documents/1/")
+            .Respond("application/json", "{}");
+        var tags = JsonDocument.Parse(tagsJson).RootElement.Clone();
+
+        var result = await DocumentTools.Update(_factory.Client, 1, tags: tags);
+
+        var response = JsonDocument.Parse(result).RootElement;
+        response.GetProperty("ok").GetBoolean().Should().BeFalse();
+        response.GetProperty("error").GetProperty("code").GetString().Should().Be("VALIDATION");
+        _factory.MockHandler.GetMatchCount(patch).Should().Be(0);
+    }
+
+    [Fact]
+    public async Task Update_WithEmptyTagString_OmitsTagsFromPatch()
+    {
+        string? requestBody = null;
+        _factory.MockHandler
+            .When(HttpMethod.Patch, "https://paperless.example.com/api/documents/1/")
+            .With(request =>
+            {
+                requestBody = request.Content?.ReadAsStringAsync().GetAwaiter().GetResult();
+                return true;
+            })
+            .Respond("application/json", TestFixtures.Documents.CreateDocumentJson());
+
+        var tags = JsonDocument.Parse("\"\"").RootElement.Clone();
+        var result = await DocumentTools.Update(_factory.Client, 1, tags: tags);
+
+        JsonDocument.Parse(result).RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+        JsonDocument.Parse(requestBody!).RootElement.TryGetProperty("tags", out _).Should().BeFalse();
+    }
+
     [Fact]
     public async Task Update_ByDefault_OmitsContentToSaveTokens()
     {
@@ -1060,6 +1208,72 @@ public class DocumentToolsTests : IDisposable
 
     #endregion
 
+    #region Permission Tests
+
+    [Fact]
+    public async Task SetPermissions_SendsOnlySpecifiedGrantLists()
+    {
+        _factory.MockHandler
+            .When(HttpMethod.Patch, "https://paperless.example.com/api/documents/1/")
+            .WithJsonContent<JsonElement>(json =>
+                json.GetProperty("owner").GetInt32() == 5 &&
+                json.GetProperty("set_permissions").GetProperty("view")
+                    .GetProperty("users").GetArrayLength() == 0 &&
+                !json.GetProperty("set_permissions").GetProperty("view").TryGetProperty("groups", out _) &&
+                json.GetProperty("set_permissions").GetProperty("change")
+                    .GetProperty("groups")[0].GetInt32() == 7 &&
+                !json.GetProperty("set_permissions").GetProperty("change").TryGetProperty("users", out _))
+            .Respond("application/json", TestFixtures.Documents.CreateDocumentJson(1, "Invoice"));
+
+        var result = await DocumentTools.SetPermissions(_factory.Client, 1,
+            owner: 5, viewUsers: [], changeGroups: [7]);
+
+        using var json = JsonDocument.Parse(result);
+        json.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task SetPermissions_OwnerOnly_DoesNotSendGrantObject()
+    {
+        _factory.MockHandler
+            .When(HttpMethod.Patch, "https://paperless.example.com/api/documents/1/")
+            .WithJsonContent<JsonElement>(json =>
+                json.GetProperty("owner").GetInt32() == 5 &&
+                !json.TryGetProperty("set_permissions", out _))
+            .Respond("application/json", TestFixtures.Documents.CreateDocumentJson(1, "Invoice"));
+
+        var result = await DocumentTools.SetPermissions(_factory.Client, 1, owner: 5);
+
+        using var json = JsonDocument.Parse(result);
+        json.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task SetPermissions_RejectsDuplicateIds()
+    {
+        var result = await DocumentTools.SetPermissions(_factory.Client, 1, viewUsers: [2, 2]);
+
+        using var json = JsonDocument.Parse(result);
+        json.RootElement.GetProperty("ok").GetBoolean().Should().BeFalse();
+        json.RootElement.GetProperty("error").GetProperty("code").GetString().Should().Be("VALIDATION");
+    }
+
+    [Fact]
+    public async Task SetPermissions_WhenForbidden_ReportsUpstreamError()
+    {
+        _factory.SetupPatchWithError("api/documents/1/", HttpStatusCode.Forbidden,
+            """{"detail":"Permission denied"}""");
+
+        var result = await DocumentTools.SetPermissions(_factory.Client, 1, viewGroups: [7]);
+
+        using var json = JsonDocument.Parse(result);
+        json.RootElement.GetProperty("ok").GetBoolean().Should().BeFalse();
+        json.RootElement.GetProperty("error").GetProperty("details")
+            .GetProperty("status_code").GetInt32().Should().Be(403);
+    }
+
+    #endregion
+
     #region Delete Tests
 
     [Fact]
@@ -1133,6 +1347,75 @@ public class DocumentToolsTests : IDisposable
         var json = JsonDocument.Parse(result);
         json.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
         json.RootElement.GetProperty("result").GetProperty("executed").GetBoolean().Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task BulkUpdate_ModifyCustomFields_SendsValuesAndRemovals()
+    {
+        using var changes = JsonDocument.Parse("""{"add_custom_fields":{"5":"ABC","6":42},"remove_custom_fields":[7]}""");
+        _factory.MockHandler
+            .When(HttpMethod.Post, "https://paperless.example.com/api/documents/bulk_edit/")
+            .WithJsonContent<JsonElement>(json =>
+                json.GetProperty("method").GetString() == "modify_custom_fields" &&
+                json.GetProperty("documents").EnumerateArray().Select(id => id.GetInt32()).SequenceEqual([1, 2]) &&
+                json.GetProperty("parameters").GetProperty("add_custom_fields").GetProperty("5").GetString() == "ABC" &&
+                json.GetProperty("parameters").GetProperty("add_custom_fields").GetProperty("6").GetInt32() == 42 &&
+                json.GetProperty("parameters").GetProperty("remove_custom_fields")[0].GetInt32() == 7)
+            .Respond("application/json", "{}");
+
+        var result = await DocumentTools.BulkUpdate(_factory.Client, "1,2", "modify_custom_fields",
+            dryRun: false, confirm: true, customFields: changes.RootElement);
+
+        JsonDocument.Parse(result).RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData("{\"add_custom_fields\":{\"5\":\"ABC\"}}", "add_custom_fields", "remove_custom_fields")]
+    [InlineData("{\"remove_custom_fields\":[5]}", "remove_custom_fields", "add_custom_fields")]
+    public async Task BulkUpdate_ModifyCustomFields_FillsMissingOperationWithEmptyValue(
+        string json, string suppliedKey, string missingKey)
+    {
+        using var changes = JsonDocument.Parse(json);
+        _factory.MockHandler
+            .When(HttpMethod.Post, "https://paperless.example.com/api/documents/bulk_edit/")
+            .WithJsonContent<JsonElement>(body =>
+                body.GetProperty("parameters").GetProperty(suppliedKey).ValueKind is JsonValueKind.Object or JsonValueKind.Array &&
+                body.GetProperty("parameters").GetProperty(missingKey).GetRawText() ==
+                    (missingKey == "add_custom_fields" ? "{}" : "[]"))
+            .Respond("application/json", "{}");
+
+        var result = await DocumentTools.BulkUpdate(_factory.Client, "1", "modify_custom_fields",
+            dryRun: false, confirm: true, customFields: changes.RootElement);
+
+        JsonDocument.Parse(result).RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData("[]")]
+    [InlineData("{}")]
+    [InlineData("{\"unknown\":[]}")]
+    [InlineData("{\"remove_custom_fields\":{}}")]
+    public async Task BulkUpdate_ModifyCustomFields_RejectsInvalidShape(string json)
+    {
+        using var changes = JsonDocument.Parse(json);
+
+        var result = await DocumentTools.BulkUpdate(_factory.Client, "1", "modify_custom_fields",
+            dryRun: false, confirm: true, customFields: changes.RootElement);
+
+        JsonDocument.Parse(result).RootElement.GetProperty("error").GetProperty("code").GetString()
+            .Should().Be("VALIDATION");
+    }
+
+    [Fact]
+    public async Task BulkUpdate_OtherOperation_RejectsCustomFieldChanges()
+    {
+        using var changes = JsonDocument.Parse("""{"remove_custom_fields":[7]}""");
+
+        var result = await DocumentTools.BulkUpdate(_factory.Client, "1", "add_tag",
+            value: 5, dryRun: false, confirm: true, customFields: changes.RootElement);
+
+        JsonDocument.Parse(result).RootElement.GetProperty("error").GetProperty("code").GetString()
+            .Should().Be("VALIDATION");
     }
 
     [Fact]
@@ -1400,6 +1683,82 @@ public class DocumentToolsTests : IDisposable
         var json = JsonDocument.Parse(result);
         json.RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
         json.RootElement.GetProperty("result").GetProperty("title").GetString().Should().Be(title);
+    }
+
+    [Theory]
+    [InlineData("correspondent", "correspondent")]
+    [InlineData("documentType", "document_type")]
+    [InlineData("storagePath", "storage_path")]
+    public async Task Update_WithMinusOne_SendsExplicitNullForThatFieldOnly(string toolArg, string wireField)
+    {
+        // Arrange
+        string? capturedBody = null;
+        _factory.MockHandler
+            .When(HttpMethod.Patch, "https://paperless.example.com/api/documents/1/")
+            .With(req =>
+            {
+                capturedBody = req.Content?.ReadAsStringAsync().GetAwaiter().GetResult();
+                return true;
+            })
+            .Respond("application/json", TestFixtures.Documents.CreateDocumentJson(1, "Doc"));
+
+        // Act
+        var result = await DocumentTools.Update(
+            _factory.Client, 1,
+            correspondent: toolArg == "correspondent" ? -1 : null,
+            documentType: toolArg == "documentType" ? -1 : null,
+            storagePath: toolArg == "storagePath" ? -1 : null);
+
+        // Assert
+        JsonDocument.Parse(result).RootElement.GetProperty("ok").GetBoolean().Should().BeTrue();
+        capturedBody.Should().Be($"{{\"{wireField}\":null}}");
+    }
+
+    [Fact]
+    public async Task Update_WithMinusOneOnAllThree_SendsThreeNullsAndKeepsOtherFields()
+    {
+        // Arrange
+        string? capturedBody = null;
+        _factory.MockHandler
+            .When(HttpMethod.Patch, "https://paperless.example.com/api/documents/1/")
+            .With(req =>
+            {
+                capturedBody = req.Content?.ReadAsStringAsync().GetAwaiter().GetResult();
+                return true;
+            })
+            .Respond("application/json", TestFixtures.Documents.CreateDocumentJson(1, "New"));
+
+        // Act
+        await DocumentTools.Update(_factory.Client, 1, title: "New", correspondent: -1, documentType: -1, storagePath: -1);
+
+        // Assert
+        using var body = JsonDocument.Parse(capturedBody!);
+        var root = body.RootElement;
+        root.GetProperty("title").GetString().Should().Be("New");
+        root.GetProperty("correspondent").ValueKind.Should().Be(JsonValueKind.Null);
+        root.GetProperty("document_type").ValueKind.Should().Be(JsonValueKind.Null);
+        root.GetProperty("storage_path").ValueKind.Should().Be(JsonValueKind.Null);
+    }
+
+    [Fact]
+    public async Task Update_WithPositiveIds_StillSendsTheIds()
+    {
+        // Arrange
+        string? capturedBody = null;
+        _factory.MockHandler
+            .When(HttpMethod.Patch, "https://paperless.example.com/api/documents/1/")
+            .With(req =>
+            {
+                capturedBody = req.Content?.ReadAsStringAsync().GetAwaiter().GetResult();
+                return true;
+            })
+            .Respond("application/json", TestFixtures.Documents.CreateDocumentJson(1, "Doc"));
+
+        // Act
+        await DocumentTools.Update(_factory.Client, 1, correspondent: 7, documentType: 8, storagePath: 9);
+
+        // Assert
+        capturedBody.Should().Be("{\"correspondent\":7,\"document_type\":8,\"storage_path\":9}");
     }
 
     [Fact]
@@ -1676,7 +2035,6 @@ public class DocumentToolsTests : IDisposable
     }
 
     #endregion
-    /// <summary>Mirrors DocumentTools.MaxInlineBase64Bytes, which is private.</summary>
     private const int MaxInlineBase64BytesForTests = 12 * 1024;
 
     private abstract class TestBodyStream : Stream

@@ -14,7 +14,47 @@ clone:
       partial: false
       tags: true
 
+services:
+  - name: redis2
+    image: redis:7-alpine
+  - name: redis3
+    image: redis:7-alpine
+
 steps:
+  - name: wait-for-redis
+    image: redis:7-alpine
+    commands:
+      - |
+        for host in redis2 redis3; do
+          for attempt in $(seq 1 30); do
+            if redis-cli -h "$host" ping >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          redis-cli -h "$host" ping
+        done
+
+  - name: paperless2
+    image: ghcr.io/paperless-ngx/paperless-ngx:2.20.14
+    detach: true
+    environment:
+      PAPERLESS_REDIS: redis://redis2:6379
+      PAPERLESS_DBENGINE: sqlite
+      PAPERLESS_SECRET_KEY: integration-test-secret-key-for-paperless-2
+      PAPERLESS_ADMIN_USER: admin
+      PAPERLESS_ADMIN_PASSWORD: integration-test
+    depends_on: [wait-for-redis]
+
+  - name: paperless3
+    image: ghcr.io/paperless-ngx/paperless-ngx:3.5.1
+    detach: true
+    environment:
+      PAPERLESS_REDIS: redis://redis3:6379
+      PAPERLESS_DBENGINE: sqlite
+      PAPERLESS_SECRET_KEY: integration-test-secret-key-for-paperless-3
+      PAPERLESS_ADMIN_USER: admin
+      PAPERLESS_ADMIN_PASSWORD: integration-test
+    depends_on: [wait-for-redis]
+
   # Determine next version based on conventional commits
   - name: calculate-version
     image: alpine
@@ -22,6 +62,7 @@ steps:
       - apk add --no-cache git
       - |
         set -e
+        git config --global --add safe.directory "$CI_WORKSPACE"
 
         # Ensure we have all tags and history
         echo "=== Fetching tags and history ==="
@@ -118,6 +159,7 @@ steps:
     image: mcr.microsoft.com/dotnet/sdk:10.0
     commands:
       - |
+        set -e
         BUMP_TYPE=$(cat .bump-type)
         if [ "$BUMP_TYPE" = "none" ]; then
           echo "No version bump, building with current version"
@@ -131,7 +173,12 @@ steps:
           dotnet build -c Release /p:Version=$VERSION
           dotnet test -c Release /p:Version=$VERSION --logger "console;verbosity=detailed"
         fi
-    depends_on: [calculate-version]
+        PAPERLESS_TEST_URL=http://paperless2:8000 PAPERLESS_TEST_VERSION=2.20.14 dotnet test PaperlessMCP.LiveTests/PaperlessMCP.LiveTests.csproj -c Release
+        PAPERLESS_TEST_URL=http://paperless3:8000 PAPERLESS_TEST_VERSION=3.5.1 dotnet test PaperlessMCP.LiveTests/PaperlessMCP.LiveTests.csproj -c Release
+        if [ "$BUMP_TYPE" != "none" ]; then
+          dotnet publish PaperlessMCP/PaperlessMCP.csproj -c Release -o PaperlessMCP/publish -p:UseAppHost=false /p:Version="$VERSION"
+        fi
+    depends_on: [calculate-version, paperless2, paperless3]
 
   # Package NuGet
   - name: package
@@ -150,8 +197,8 @@ steps:
         ls -la ./artifacts/
     depends_on: [build-and-test]
 
-  # Build and push Docker with Kaniko
-  - name: docker
+  # Package the same framework-dependent app into each native runtime image.
+  - name: docker-amd64
     image: gcr.io/kaniko-project/executor:debug
     environment:
       GHCR_USERNAME:
@@ -160,6 +207,7 @@ steps:
         from_secret: github_token
     commands:
       - |
+        set -e
         BUMP_TYPE=$(cat .bump-type)
         if [ "$BUMP_TYPE" = "none" ]; then
           echo "No version bump, skipping docker build"
@@ -167,16 +215,76 @@ steps:
         fi
 
         VERSION=$(cat .version)
-        echo "Building Docker image version: $VERSION"
+        echo "Building AMD64 Docker image version: $VERSION"
         mkdir -p /kaniko/.docker
         echo "{\"auths\":{\"ghcr.io\":{\"username\":\"$GHCR_USERNAME\",\"password\":\"$GHCR_TOKEN\"}}}" > /kaniko/.docker/config.json
         /kaniko/executor \
           --context="$CI_WORKSPACE/PaperlessMCP" \
-          --dockerfile="$CI_WORKSPACE/PaperlessMCP/Dockerfile" \
-          --destination="ghcr.io/barryw/paperlessmcp:v$VERSION" \
-          --destination="ghcr.io/barryw/paperlessmcp:latest" \
+          --dockerfile="$CI_WORKSPACE/PaperlessMCP/Dockerfile.release" \
+          --destination="ghcr.io/barryw/paperlessmcp:v$VERSION-amd64" \
+          --custom-platform=linux/amd64 \
           --build-arg="VERSION=$VERSION"
     depends_on: [build-and-test]
+
+  - name: docker-arm64
+    image: gcr.io/kaniko-project/executor:debug
+    environment:
+      GHCR_USERNAME:
+        from_secret: github_username
+      GHCR_TOKEN:
+        from_secret: github_token
+    commands:
+      - |
+        set -e
+        BUMP_TYPE=$(cat .bump-type)
+        if [ "$BUMP_TYPE" = "none" ]; then
+          echo "No version bump, skipping docker build"
+          exit 0
+        fi
+
+        VERSION=$(cat .version)
+        echo "Building ARM64 Docker image version: $VERSION"
+        mkdir -p /kaniko/.docker
+        echo "{\"auths\":{\"ghcr.io\":{\"username\":\"$GHCR_USERNAME\",\"password\":\"$GHCR_TOKEN\"}}}" > /kaniko/.docker/config.json
+        /kaniko/executor \
+          --context="$CI_WORKSPACE/PaperlessMCP" \
+          --dockerfile="$CI_WORKSPACE/PaperlessMCP/Dockerfile.release" \
+          --destination="ghcr.io/barryw/paperlessmcp:v$VERSION-arm64" \
+          --custom-platform=linux/arm64 \
+          --build-arg="VERSION=$VERSION"
+    depends_on: [build-and-test]
+
+  - name: docker-manifest
+    image: gcr.io/go-containerregistry/crane:debug
+    entrypoint: ["/busybox/sh", "-c", "echo $CI_SCRIPT | base64 -d | /busybox/sh -e"]
+    environment:
+      GHCR_USERNAME:
+        from_secret: github_username
+      GHCR_TOKEN:
+        from_secret: github_token
+    commands:
+      - |
+        set -e
+        BUMP_TYPE=$(cat .bump-type)
+        if [ "$BUMP_TYPE" = "none" ]; then
+          echo "No version bump, skipping docker manifest"
+          exit 0
+        fi
+
+        VERSION=$(cat .version)
+        IMAGE=ghcr.io/barryw/paperlessmcp
+        export DOCKER_CONFIG=/tmp/paperlessmcp-docker-config
+        mkdir -p "$DOCKER_CONFIG"
+        echo "{\"auths\":{\"ghcr.io\":{\"username\":\"$GHCR_USERNAME\",\"password\":\"$GHCR_TOKEN\"}}}" > "$DOCKER_CONFIG/config.json"
+        crane index append \
+          -m "$IMAGE:v$VERSION-amd64" \
+          -m "$IMAGE:v$VERSION-arm64" \
+          -t "$IMAGE:v$VERSION"
+        crane manifest "$IMAGE:v$VERSION" > /tmp/paperlessmcp-manifest.json
+        grep -Eq '"architecture"[[:space:]]*:[[:space:]]*"amd64"' /tmp/paperlessmcp-manifest.json
+        grep -Eq '"architecture"[[:space:]]*:[[:space:]]*"arm64"' /tmp/paperlessmcp-manifest.json
+        crane tag "$IMAGE:v$VERSION" latest
+    depends_on: [docker-amd64, docker-arm64]
 
   # Commit version.json, create git tag and push
   - name: git-tag
@@ -196,6 +304,7 @@ steps:
         VERSION=$(cat .version)
         echo "Creating tag $TAG for version $VERSION"
 
+        git config --global --add safe.directory "$CI_WORKSPACE"
         git config user.email "ci@woodpecker.local"
         git config user.name "Woodpecker CI"
         git remote set-url origin "https://x-access-token:$GITHUB_TOKEN@github.com/barryw/PaperlessMCP.git"
@@ -208,7 +317,7 @@ steps:
         # Create and push tag
         git tag -a "$TAG" -m "Release $VERSION"
         git push origin "$TAG"
-    depends_on: [package, docker]
+    depends_on: [package, docker-manifest]
 
   # Create GitHub release
   - name: release
@@ -218,37 +327,49 @@ steps:
         from_secret: github_token
     commands:
       - |
+        set -e
         BUMP_TYPE=$(cat .bump-type)
         if [ "$BUMP_TYPE" = "none" ]; then
           echo "No version bump, skipping release"
           exit 0
         fi
 
-        apk add --no-cache curl git
+        apk add --no-cache curl git jq
+        git config --global --add safe.directory "$CI_WORKSPACE"
 
         TAG=$(cat .tag)
         VERSION=$(cat .version)
-        LATEST_TAG=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo "v0.0.0")
+        LATEST_TAG=$(git describe --tags --abbrev=0 "$TAG^" 2>/dev/null || true)
 
         echo "Creating GitHub release for $TAG"
 
-        # Generate changelog from commits
-        if [ "$LATEST_TAG" = "v0.0.0" ]; then
-          CHANGELOG=$(git log --pretty=format:"- %s" HEAD | head -20)
+        if [ -n "$LATEST_TAG" ]; then
+          NOTES_REQUEST=$(jq -n --arg tag "$TAG" --arg previous "$LATEST_TAG" \
+            '{tag_name: $tag, previous_tag_name: $previous}')
         else
-          CHANGELOG=$(git log --pretty=format:"- %s" "$LATEST_TAG..HEAD^" | head -20)
+          NOTES_REQUEST=$(jq -n --arg tag "$TAG" '{tag_name: $tag}')
         fi
 
-        # Escape JSON special characters
-        CHANGELOG_JSON=$(echo "$CHANGELOG" | sed 's/\\/\\\\/g' | sed 's/"/\\"/g' | sed ':a;N;$!ba;s/\n/\\n/g')
+        BODY=$(curl -fsS -X POST \
+          -H "Authorization: Bearer $GITHUB_TOKEN" \
+          -H "Accept: application/vnd.github+json" \
+          -H "Content-Type: application/json" \
+          https://api.github.com/repos/barryw/PaperlessMCP/releases/generate-notes \
+          -d "$NOTES_REQUEST" | jq -er '.body | select(length > 0)')
+        if ! printf '%s\n' "$BODY" | grep -q '^\* '; then
+          echo "Release notes contain no changes; refusing to publish empty changelog"
+          exit 1
+        fi
 
-        BODY="## What's Changed\n\n$CHANGELOG_JSON\n\n**Full Changelog**: https://github.com/barryw/PaperlessMCP/compare/$LATEST_TAG...$TAG"
-
-        curl -X POST \
-          -H "Authorization: token $GITHUB_TOKEN" \
-          -H "Accept: application/vnd.github.v3+json" \
+        RELEASE_REQUEST=$(jq -n --arg tag "$TAG" --arg name "Release $VERSION" \
+          --arg body "$BODY" \
+          '{tag_name: $tag, name: $name, body: $body, draft: false, prerelease: false}')
+        curl -fsS -X POST \
+          -H "Authorization: Bearer $GITHUB_TOKEN" \
+          -H "Accept: application/vnd.github+json" \
+          -H "Content-Type: application/json" \
           https://api.github.com/repos/barryw/PaperlessMCP/releases \
-          -d "{\"tag_name\":\"$TAG\",\"name\":\"Release $VERSION\",\"body\":\"$BODY\",\"draft\":false,\"prerelease\":false}"
+          -d "$RELEASE_REQUEST" > /dev/null
     depends_on: [git-tag]
 
   # Deploy to Kubernetes
@@ -296,4 +417,4 @@ steps:
         fi
 
         echo "Deployment complete!"
-    depends_on: [docker, release]
+    depends_on: [docker-manifest, release]

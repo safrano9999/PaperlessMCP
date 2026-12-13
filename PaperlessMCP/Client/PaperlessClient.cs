@@ -10,8 +10,10 @@ using PaperlessMCP.Models.Correspondents;
 using PaperlessMCP.Models.CustomFields;
 using PaperlessMCP.Models.Documents;
 using PaperlessMCP.Models.DocumentTypes;
+using PaperlessMCP.Models.Groups;
 using PaperlessMCP.Models.StoragePaths;
 using PaperlessMCP.Models.Tags;
+using PaperlessMCP.Models.Users;
 
 namespace PaperlessMCP.Client;
 
@@ -44,6 +46,16 @@ public class PaperlessClient
     /// Directory that <c>paperless_documents_export_to_outbox</c> writes exported files to.
     /// </summary>
     public string OutboxDirectory => _options.OutboxDirectory;
+
+    /// <summary>
+    /// Effective upper bound (in bytes) on the file size that
+    /// <c>paperless_documents_download</c> inlines as base64, falling back to
+    /// <see cref="PaperlessOptions.DefaultMaxInlineBase64Bytes"/> when not configured to a
+    /// positive value.
+    /// </summary>
+    public int MaxInlineBase64Bytes => _options.MaxInlineBase64Bytes > 0
+        ? _options.MaxInlineBase64Bytes
+        : PaperlessOptions.DefaultMaxInlineBase64Bytes;
 
     /// <summary>
     /// Normalizes a requested page size to the configured positive upper bound.
@@ -136,7 +148,8 @@ public class PaperlessClient
         int? pageSize = null,
         string? ordering = null,
         string? customFieldQuery = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool fullPerms = false)
     {
         var result = await SearchDocumentsWithResultAsync(
             query,
@@ -154,7 +167,8 @@ public class PaperlessClient
             pageSize,
             ordering,
             customFieldQuery,
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken,
+            fullPerms).ConfigureAwait(false);
 
         return result.IsSuccess && result.Value != null
             ? result.Value
@@ -177,7 +191,8 @@ public class PaperlessClient
         int? pageSize = null,
         string? ordering = null,
         string? customFieldQuery = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool fullPerms = false)
     {
         var queryParams = HttpUtility.ParseQueryString(string.Empty);
 
@@ -226,6 +241,9 @@ public class PaperlessClient
         if (!string.IsNullOrEmpty(ordering))
             queryParams["ordering"] = ordering;
 
+        if (fullPerms)
+            queryParams["full_perms"] = "true";
+
         var url = $"api/documents/?{queryParams}";
         return await GetWithResultAsync<PaginatedResult<DocumentSearchResult>>(url, cancellationToken).ConfigureAwait(false);
     }
@@ -233,9 +251,10 @@ public class PaperlessClient
     /// <summary>
     /// Gets a document by ID.
     /// </summary>
-    public async Task<Document?> GetDocumentAsync(int id, CancellationToken cancellationToken = default)
+    public async Task<Document?> GetDocumentAsync(int id, CancellationToken cancellationToken = default, bool fullPerms = false)
     {
-        return await GetAsync<Document>($"api/documents/{id}/", cancellationToken).ConfigureAwait(false);
+        var url = $"api/documents/{id}/" + (fullPerms ? "?full_perms=true" : string.Empty);
+        return await GetAsync<Document>(url, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -252,7 +271,39 @@ public class PaperlessClient
     /// </summary>
     public async Task<ApiResult<Document>> UpdateDocumentWithResultAsync(int id, DocumentUpdateRequest request, CancellationToken cancellationToken = default)
     {
-        return await PatchWithResultAsync<Document>($"api/documents/{id}/", request, cancellationToken).ConfigureAwait(false);
+        // JsonOptions uses WhenWritingNull, so a null property never reaches the wire. Paperless
+        // only unassigns correspondent / document_type / storage_path when it receives an explicit
+        // null, so those fields are added to the body by hand when the caller asked to clear them.
+        var body = JsonSerializer.SerializeToNode(request, JsonOptions)!.AsObject();
+        if (request.ClearCorrespondent) body["correspondent"] = null;
+        if (request.ClearDocumentType) body["document_type"] = null;
+        if (request.ClearStoragePath) body["storage_path"] = null;
+
+        return await PatchWithResultAsync<Document>($"api/documents/{id}/", body, cancellationToken).ConfigureAwait(false);
+    }
+
+    public Task<ApiResult<Document>> SetDocumentPermissionsWithResultAsync(
+        int id,
+        int? owner = null,
+        int[]? viewUsers = null,
+        int[]? viewGroups = null,
+        int[]? changeUsers = null,
+        int[]? changeGroups = null,
+        CancellationToken cancellationToken = default)
+    {
+        var hasView = viewUsers is not null || viewGroups is not null;
+        var hasChange = changeUsers is not null || changeGroups is not null;
+        // Paperless leaves omitted permission collections untouched.
+        var request = new
+        {
+            owner,
+            set_permissions = hasView || hasChange ? new
+            {
+                view = hasView ? new { users = viewUsers, groups = viewGroups } : null,
+                change = hasChange ? new { users = changeUsers, groups = changeGroups } : null
+            } : null
+        };
+        return PatchWithResultAsync<Document>($"api/documents/{id}/", request, cancellationToken);
     }
 
     /// <summary>
@@ -718,16 +769,53 @@ public class PaperlessClient
 
     #endregion
 
+    #region Workflows
+
+    public Task<ApiResult<PaginatedResult<JsonElement>>> GetWorkflowsAsync(int page = 1, int? pageSize = null, CancellationToken cancellationToken = default) =>
+        GetWithResultAsync<PaginatedResult<JsonElement>>(
+            $"api/workflows/?page={page}&page_size={GetEffectivePageSize(pageSize)}", cancellationToken);
+
+    public Task<ApiResult<JsonElement>> GetWorkflowAsync(int id, CancellationToken cancellationToken = default) =>
+        GetWithResultAsync<JsonElement>($"api/workflows/{id}/", cancellationToken);
+
+    public Task<ApiResult<JsonElement>> CreateWorkflowAsync(object request, CancellationToken cancellationToken = default) =>
+        PostWithResultAsync<JsonElement>("api/workflows/", request, cancellationToken);
+
+    public Task<ApiResult<JsonElement>> UpdateWorkflowAsync(int id, object request, CancellationToken cancellationToken = default) =>
+        PatchWithResultAsync<JsonElement>($"api/workflows/{id}/", request, cancellationToken);
+
+    public Task<ApiResult<bool>> DeleteWorkflowAsync(int id, CancellationToken cancellationToken = default) =>
+        DeleteWithResultAsync($"api/workflows/{id}/", cancellationToken);
+
+    #endregion
+
+    #region Users and Groups
+
+    public Task<ApiResult<PaginatedResult<PaperlessUser>>> GetUsersAsync(int page = 1, int? pageSize = null, CancellationToken cancellationToken = default) =>
+        GetWithResultAsync<PaginatedResult<PaperlessUser>>(
+            $"api/users/?page={page}&page_size={GetEffectivePageSize(pageSize)}", cancellationToken);
+
+    public Task<ApiResult<PaginatedResult<PaperlessGroup>>> GetGroupsAsync(int page = 1, int? pageSize = null, CancellationToken cancellationToken = default) =>
+        GetWithResultAsync<PaginatedResult<PaperlessGroup>>(
+            $"api/groups/?page={page}&page_size={GetEffectivePageSize(pageSize)}", cancellationToken);
+
+    #endregion
+
     #region Custom Fields
 
     public async Task<PaginatedResult<CustomField>> GetCustomFieldsAsync(int page = 1, int? pageSize = null, CancellationToken cancellationToken = default)
+    {
+        var result = await GetCustomFieldsWithResultAsync(page, pageSize, cancellationToken).ConfigureAwait(false);
+        return result.IsSuccess ? result.Value! : new PaginatedResult<CustomField>();
+    }
+
+    public async Task<ApiResult<PaginatedResult<CustomField>>> GetCustomFieldsWithResultAsync(int page = 1, int? pageSize = null, CancellationToken cancellationToken = default)
     {
         var queryParams = HttpUtility.ParseQueryString(string.Empty);
         queryParams["page"] = page.ToString();
         queryParams["page_size"] = GetEffectivePageSize(pageSize).ToString();
 
-        return await GetAsync<PaginatedResult<CustomField>>($"api/custom_fields/?{queryParams}", cancellationToken).ConfigureAwait(false)
-               ?? new PaginatedResult<CustomField>();
+        return await GetWithResultAsync<PaginatedResult<CustomField>>($"api/custom_fields/?{queryParams}", cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<CustomField?> GetCustomFieldAsync(int id, CancellationToken cancellationToken = default)

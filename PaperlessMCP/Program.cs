@@ -2,6 +2,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using ModelContextProtocol.AspNetCore;
 using ModelContextProtocol.Server;
 using PaperlessMCP.Client;
 using PaperlessMCP.Configuration;
@@ -10,11 +11,20 @@ using Polly;
 using Polly.Extensions.Http;
 
 var useStdio = args.Contains("--stdio");
+var toolAllowlist = Environment.GetEnvironmentVariable("MCP_TOOL_ALLOWLIST");
 
 if (useStdio)
 {
     // stdio transport for local usage (Claude Desktop)
-    var builder = Host.CreateApplicationBuilder(args);
+    //
+    // Pin the content root to the install directory. Claude Desktop starts MCP servers
+    // with cwd "/", and the host's default appsettings reload watcher would otherwise
+    // watch the whole filesystem, holding memory for every file event on the machine.
+    var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings
+    {
+        Args = args,
+        ContentRootPath = AppContext.BaseDirectory,
+    });
 
     ConfigureServices(builder.Services, builder.Configuration);
 
@@ -26,7 +36,11 @@ if (useStdio)
     builder.Services
         .AddMcpServer()
         .WithStdioServerTransport()
-        .WithToolsFromAssembly();
+        .WithToolsFromAssembly()
+        .WithRequestFilters(filters => filters.AddListToolsFilter(
+            next => async (context, cancellationToken) =>
+                NullableSchemaCompatibility.Apply(ToolVisibility.Apply(
+                    await next(context, cancellationToken).ConfigureAwait(false), toolAllowlist))));
 
     await builder.Build().RunAsync();
 }
@@ -34,6 +48,7 @@ else
 {
     // HTTP transport for remote usage
     var builder = WebApplication.CreateBuilder(args);
+    var stateless = GetBool(builder.Configuration, "Mcp:Stateless", "MCP_STATELESS", defaultValue: false);
 
     ConfigureServices(builder.Services, builder.Configuration);
 
@@ -41,17 +56,36 @@ else
         .AddMcpServer()
         .WithHttpTransport(options =>
         {
-            // Disable idle timeout completely - sessions should never be killed due to inactivity
-            // The SDK's IdleTrackingBackgroundService respects InfiniteTimeSpan to skip idle-based pruning
+            // Keep existing no-timeout behavior for legacy initialized sessions.
+#pragma warning disable MCP9006
             options.IdleTimeout = Timeout.InfiniteTimeSpan;
+#pragma warning restore MCP9006
+            options.SessionMode = stateless
+                ? HttpServerSessionMode.Stateless
+                : HttpServerSessionMode.StatefulForInitializeClients;
         })
-        .WithToolsFromAssembly();
+        .WithToolsFromAssembly()
+        .WithRequestFilters(filters => filters.AddListToolsFilter(
+            next => async (context, cancellationToken) =>
+                NullableSchemaCompatibility.Apply(ToolVisibility.Apply(
+                    await next(context, cancellationToken).ConfigureAwait(false), toolAllowlist))));
 
     var app = builder.Build();
 
     var port = app.Configuration.GetValue<int?>("Mcp:Port")
                ?? (Environment.GetEnvironmentVariable("MCP_PORT") is string portStr && int.TryParse(portStr, out var p) ? p : 5000);
     var relaxAcceptHeader = GetBool(app.Configuration, "Mcp:RelaxAcceptHeader", "MCP_RELAX_ACCEPT_HEADER", defaultValue: false);
+
+    if (stateless)
+    {
+        app.Use(async (context, next) =>
+        {
+            // Some clients keep sending their old session ID after a restart.
+            if (context.Request.Path.StartsWithSegments("/mcp"))
+                context.Request.Headers.Remove("Mcp-Session-Id");
+            await next().ConfigureAwait(false);
+        });
+    }
 
     if (relaxAcceptHeader)
     {
@@ -71,7 +105,7 @@ else
 
     app.MapMcp("/mcp");
 
-    app.Logger.LogInformation("PaperlessMCP server starting on port {Port} with infinite session timeout", port);
+    app.Logger.LogInformation("PaperlessMCP server starting on port {Port} in {Mode} mode", port, stateless ? "stateless" : "stateful");
     app.Logger.LogInformation("MCP endpoint available at: http://localhost:{Port}/mcp", port);
 
     await app.RunAsync($"http://0.0.0.0:{port}");
@@ -116,6 +150,13 @@ void ConfigureServices(IServiceCollection services, IConfiguration configuration
                                   ?? Environment.GetEnvironmentVariable("OUTBOX_DIR")
                                   ?? configuration.GetValue<string>("Paperless:OutboxDirectory")
                                   ?? PaperlessOptions.DefaultOutboxDirectory;
+
+        options.MaxInlineBase64Bytes = ParsingHelpers.ParsePositiveMiB(
+            Environment.GetEnvironmentVariable("PAPERLESS_MCP_MAX_INLINE_MB"),
+            ParsingHelpers.ParsePositiveInt(
+                Environment.GetEnvironmentVariable("MAX_INLINE_BASE64_BYTES"),
+                configuration.GetValue<int?>("Paperless:MaxInlineBase64Bytes")
+                    ?? PaperlessOptions.DefaultMaxInlineBase64Bytes));
     });
 
     // Configure retry policy for transient errors

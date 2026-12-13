@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using ModelContextProtocol.Server;
 using PaperlessMCP.Client;
 using PaperlessMCP.Models.Common;
@@ -15,7 +16,7 @@ namespace PaperlessMCP.Tools;
 [McpServerToolType]
 public static class DocumentTools
 {
-    [McpServerTool(Name = "paperless_documents_search")]
+    [McpServerTool(Name = "paperless_documents_search", ReadOnly = true, Destructive = false)]
     [Description("Search for documents with full-text search and filters. Supports pagination.")]
     public static async Task<string> Search(
         PaperlessClient client,
@@ -35,7 +36,8 @@ public static class DocumentTools
         [Description("Ordering field (e.g., 'created', '-created', 'title')")] string? ordering = null,
         [Description("Filter by custom field values using the Paperless-ngx custom field query grammar: a JSON expression of the form [\"field name\", \"operator\", value] (e.g. [\"Invoice Number\", \"icontains\", \"INV-2024\"]) or a logical group [\"AND\"|\"OR\"|\"NOT\", [expr, ...]]. Operators include exact, in, isnull, exists, contains, icontains, istartswith, iendswith, gt, gte, lt, lte, range.")] string? customFieldQuery = null,
         [Description("Include document content in results (default: false). Use paperless_documents_get for full content.")] bool includeContent = false,
-        [Description("Max content length per document when includeContent=true (default: 500). Use 0 for unlimited.")] int contentMaxLength = 500)
+        [Description("Max content length per document when includeContent=true (default: 500). Use 0 for unlimited.")] int contentMaxLength = 500,
+        [Description("Include full view/change user and group permissions for each document (default: false)")] bool fullPerms = false)
     {
         var tagIds = ParseIntArray(tags);
         var tagExcludeIds = ParseIntArray(tagsExclude);
@@ -61,7 +63,8 @@ public static class DocumentTools
             page: page,
             pageSize: effectivePageSize,
             ordering: ordering,
-            customFieldQuery: customFieldQuery
+            customFieldQuery: customFieldQuery,
+            fullPerms: fullPerms
         ).ConfigureAwait(false);
 
         if (!searchResult.IsSuccess)
@@ -100,13 +103,14 @@ public static class DocumentTools
         return JsonSerializer.Serialize(response);
     }
 
-    [McpServerTool(Name = "paperless_documents_get")]
-    [Description("Get a document by its ID.")]
+    [McpServerTool(Name = "paperless_documents_get", ReadOnly = true, Destructive = false)]
+    [Description("Get a document by its ID, optionally including full permissions.")]
     public static async Task<string> Get(
         PaperlessClient client,
-        [Description("Document ID")] int id)
+        [Description("Document ID")] int id,
+        [Description("Include full view/change user and group permissions (default: false)")] bool fullPerms = false)
     {
-        var document = await client.GetDocumentAsync(id).ConfigureAwait(false);
+        var document = await client.GetDocumentAsync(id, fullPerms: fullPerms).ConfigureAwait(false);
 
         if (document == null)
         {
@@ -125,19 +129,12 @@ public static class DocumentTools
         return JsonSerializer.Serialize(response);
     }
 
-    /// <summary>
-    /// Upper bound on the raw file size returnable inline as base64. base64 inflates by ~4/3
-    /// and the whole tool response must fit the model's tool-output budget, so this is kept
-    /// deliberately small: anything larger must go through paperless_documents_export_to_outbox.
-    /// </summary>
-    private const int MaxInlineBase64Bytes = 12 * 1024;
-
-    [McpServerTool(Name = "paperless_documents_download")]
+    [McpServerTool(Name = "paperless_documents_download", ReadOnly = true, Destructive = false)]
     [Description("Get download URLs for a document's original file, preview, and thumbnail. Set returnBase64=true to also inline the file bytes as base64, but only for tiny files: use paperless_documents_export_to_outbox for anything real.")]
     public static async Task<string> Download(
         PaperlessClient client,
         [Description("Document ID")] int id,
-        [Description("Also return the file content as base64 (only allowed for tiny files, ~12 KB). Use paperless_documents_export_to_outbox otherwise.")] bool returnBase64 = false)
+        [Description("Also return the file content as base64. Allowed only for small files (default limit ~12 KB, configurable via MAX_INLINE_BASE64_BYTES). Use paperless_documents_export_to_outbox otherwise.")] bool returnBase64 = false)
     {
         var document = await client.GetDocumentAsync(id).ConfigureAwait(false);
 
@@ -162,6 +159,8 @@ public static class DocumentTools
             return JsonSerializer.Serialize(response);
         }
 
+        var maxInlineBytes = client.MaxInlineBase64Bytes;
+
         var (file, error) = await client.OpenDocumentFileAsync(id).ConfigureAwait(false);
         if (error != null || file == null)
         {
@@ -181,7 +180,7 @@ public static class DocumentTools
             bool exceeded;
             try
             {
-                (content, exceeded) = await file.ReadAtMostAsync(MaxInlineBase64Bytes).ConfigureAwait(false);
+                (content, exceeded) = await file.ReadAtMostAsync(maxInlineBytes).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -198,10 +197,10 @@ public static class DocumentTools
             {
                 var size = file.ContentLength is { } length
                     ? $"{length} bytes"
-                    : $"larger than {MaxInlineBase64Bytes} bytes";
+                    : $"larger than {maxInlineBytes} bytes";
                 var errorResponse = McpErrorResponse.Create(
                     ErrorCodes.Validation,
-                    $"File is {size}; too large to inline as base64 (limit {MaxInlineBase64Bytes}). Use paperless_documents_export_to_outbox instead.",
+                    $"File is {size}; too large to inline as base64 (limit {maxInlineBytes}). Use paperless_documents_export_to_outbox instead.",
                     meta: new McpMeta { PaperlessBaseUrl = client.BaseUrl }
                 );
                 return JsonSerializer.Serialize(errorResponse);
@@ -396,7 +395,7 @@ public static class DocumentTools
         }
     }
 
-    [McpServerTool(Name = "paperless_documents_preview")]
+    [McpServerTool(Name = "paperless_documents_preview", ReadOnly = true, Destructive = false)]
     [Description("Get the preview URL for a document.")]
     public static async Task<string> Preview(
         PaperlessClient client,
@@ -423,7 +422,7 @@ public static class DocumentTools
         return JsonSerializer.Serialize(response);
     }
 
-    [McpServerTool(Name = "paperless_documents_thumbnail")]
+    [McpServerTool(Name = "paperless_documents_thumbnail", ReadOnly = true, Destructive = false)]
     [Description("Get the thumbnail URL for a document.")]
     public static async Task<string> Thumbnail(
         PaperlessClient client,
@@ -638,7 +637,7 @@ public static class DocumentTools
         [Description("Correspondent ID (optional, use -1 to clear)")] int? correspondent = null,
         [Description("Document type ID (optional, use -1 to clear)")] int? documentType = null,
         [Description("Storage path ID (optional, use -1 to clear)")] int? storagePath = null,
-        [Description("Tag IDs to set (comma-separated, optional)")] string? tags = null,
+        [Description("Tag IDs to set as an integer array or comma-separated string (optional; [] clears tags)")] JsonElement? tags = null,
         [Description("Archive serial number (optional)")] int? archiveSerialNumber = null,
         [Description("Created date (YYYY-MM-DD, optional)")] string? created = null,
         [Description("Include the document's full OCR content in the response (default: false). Leave false for metadata-only updates to save tokens.")] bool includeContent = false)
@@ -656,13 +655,44 @@ public static class DocumentTools
             return JsonSerializer.Serialize(errorResponse);
         }
 
+        List<int>? parsedTags = null;
+        if (tags is { ValueKind: not JsonValueKind.Null } tagValue)
+        {
+            if (tagValue.ValueKind == JsonValueKind.Array)
+            {
+                try { parsedTags = tagValue.Deserialize<List<int>>(); }
+                catch (JsonException) { }
+            }
+            else if (tagValue.ValueKind == JsonValueKind.String)
+            {
+                var tagString = tagValue.GetString()!;
+                var parsed = ParseIntArray(tagString);
+                if (parsed is not null && parsed.Length == tagString.Split(',').Length)
+                    parsedTags = parsed.ToList();
+            }
+
+            if (parsedTags is null && !(tagValue.ValueKind == JsonValueKind.String &&
+                string.IsNullOrWhiteSpace(tagValue.GetString())))
+            {
+                var errorResponse = McpErrorResponse.Create(
+                    ErrorCodes.Validation,
+                    "tags must be an array of integer IDs or a comma-separated list of integer IDs",
+                    meta: new McpMeta { PaperlessBaseUrl = client.BaseUrl }
+                );
+                return JsonSerializer.Serialize(errorResponse);
+            }
+        }
+
         var request = new DocumentUpdateRequest
         {
             Title = title,
             Correspondent = correspondent == -1 ? null : correspondent,
+            ClearCorrespondent = correspondent == -1,
             DocumentType = documentType == -1 ? null : documentType,
+            ClearDocumentType = documentType == -1,
             StoragePath = storagePath == -1 ? null : storagePath,
-            Tags = ParseIntArray(tags)?.ToList(),
+            ClearStoragePath = storagePath == -1,
+            Tags = parsedTags,
             ArchiveSerialNumber = archiveSerialNumber,
             Created = ParseDate(created)
         };
@@ -690,6 +720,56 @@ public static class DocumentTools
             new McpMeta { PaperlessBaseUrl = client.BaseUrl }
         );
         return JsonSerializer.Serialize(response);
+    }
+
+    [McpServerTool(Name = "paperless_documents_set_permissions", Destructive = true)]
+    [Description("Set document owner and selected view/change grants. Omitted grant lists stay unchanged; an empty list clears that grant list. Use paperless_documents_get with fullPerms=true to verify.")]
+    public static async Task<string> SetPermissions(
+        PaperlessClient client,
+        [Description("Document ID")] int id,
+        [Description("New owner user ID (optional)")] int? owner = null,
+        [Description("User IDs with view access (optional; [] clears this list)")] int[]? viewUsers = null,
+        [Description("Group IDs with view access (optional; [] clears this list)")] int[]? viewGroups = null,
+        [Description("User IDs with change access (optional; [] clears this list)")] int[]? changeUsers = null,
+        [Description("Group IDs with change access (optional; [] clears this list)")] int[]? changeGroups = null)
+    {
+        if (owner is null && viewUsers is null && viewGroups is null && changeUsers is null && changeGroups is null)
+            return JsonSerializer.Serialize(McpErrorResponse.Create(
+                ErrorCodes.Validation, "Specify owner or at least one permission list",
+                meta: new McpMeta { PaperlessBaseUrl = client.BaseUrl }));
+
+        if (owner is < 1)
+            return JsonSerializer.Serialize(McpErrorResponse.Create(
+                ErrorCodes.Validation, "owner must be a positive user ID",
+                meta: new McpMeta { PaperlessBaseUrl = client.BaseUrl }));
+
+        foreach (var (name, ids) in new[]
+                 {
+                     ("viewUsers", viewUsers), ("viewGroups", viewGroups),
+                     ("changeUsers", changeUsers), ("changeGroups", changeGroups)
+                 })
+        {
+            if (ids is not null && (ids.Any(id => id < 1) || ids.Distinct().Count() != ids.Length))
+                return JsonSerializer.Serialize(McpErrorResponse.Create(
+                    ErrorCodes.Validation, $"{name} must contain distinct positive IDs",
+                    meta: new McpMeta { PaperlessBaseUrl = client.BaseUrl }));
+        }
+
+        var result = await client.SetDocumentPermissionsWithResultAsync(
+            id, owner, viewUsers, viewGroups, changeUsers, changeGroups).ConfigureAwait(false);
+        if (!result.IsSuccess)
+        {
+            var error = result.Error!;
+            return JsonSerializer.Serialize(McpErrorResponse.Create(
+                error.StatusCode == System.Net.HttpStatusCode.NotFound ? ErrorCodes.NotFound : ErrorCodes.UpstreamError,
+                $"Failed to set permissions for document {id}: {error.Message}",
+                new { status_code = (int)error.StatusCode, response_body = error.ResponseBody },
+                new McpMeta { PaperlessBaseUrl = client.BaseUrl }));
+        }
+
+        return JsonSerializer.Serialize(McpResponse<object>.Success(
+            new { document_id = id, owner = result.Value!.Owner, updated = true },
+            new McpMeta { PaperlessBaseUrl = client.BaseUrl }));
     }
 
     [McpServerTool(Name = "paperless_documents_delete")]
@@ -753,10 +833,11 @@ public static class DocumentTools
     public static async Task<string> BulkUpdate(
         PaperlessClient client,
         [Description("Document IDs (comma-separated)")] string documentIds,
-        [Description("Operation: add_tag, remove_tag, set_correspondent, set_document_type, set_storage_path, delete, reprocess")] string operation,
+        [Description("Operation: add_tag, remove_tag, set_correspondent, set_document_type, set_storage_path, modify_custom_fields, delete, reprocess")] string operation,
         [Description("Parameter value (e.g., tag ID, correspondent ID)")] int? value = null,
         [Description("Dry run mode - shows what would change without applying")] bool dryRun = true,
-        [Description("Must be true to execute the operation")] bool confirm = false)
+        [Description("Must be true to execute the operation")] bool confirm = false,
+        [Description("For modify_custom_fields: object with add_custom_fields (field ID to value map or ID array) and/or remove_custom_fields (ID array)")] JsonElement? customFields = null)
     {
         var ids = ParseIntArray(documentIds);
 
@@ -770,12 +851,32 @@ public static class DocumentTools
             return JsonSerializer.Serialize(errorResponse);
         }
 
-        var validOperations = new[] { "add_tag", "remove_tag", "set_correspondent", "set_document_type", "set_storage_path", "delete", "reprocess" };
+        var validOperations = new[] { "add_tag", "remove_tag", "set_correspondent", "set_document_type", "set_storage_path", "modify_custom_fields", "delete", "reprocess" };
         if (!validOperations.Contains(operation))
         {
             var errorResponse = McpErrorResponse.Create(
                 ErrorCodes.Validation,
                 $"Invalid operation. Valid operations: {string.Join(", ", validOperations)}",
+                meta: new McpMeta { PaperlessBaseUrl = client.BaseUrl }
+            );
+            return JsonSerializer.Serialize(errorResponse);
+        }
+
+        var invalidCustomFields = operation == "modify_custom_fields"
+            ? customFields is not { ValueKind: JsonValueKind.Object } changes ||
+              !changes.EnumerateObject().Any() ||
+              changes.EnumerateObject().Any(property => property.Name switch
+              {
+                  "add_custom_fields" => property.Value.ValueKind is not (JsonValueKind.Object or JsonValueKind.Array),
+                  "remove_custom_fields" => property.Value.ValueKind != JsonValueKind.Array,
+                  _ => true
+              })
+            : customFields.HasValue;
+        if (invalidCustomFields)
+        {
+            var errorResponse = McpErrorResponse.Create(
+                ErrorCodes.Validation,
+                "customFields is only for modify_custom_fields and must contain add_custom_fields (object or array) and/or remove_custom_fields (array)",
                 meta: new McpMeta { PaperlessBaseUrl = client.BaseUrl }
             );
             return JsonSerializer.Serialize(errorResponse);
@@ -808,6 +909,13 @@ public static class DocumentTools
             "set_storage_path" => new { storage_path = value },
             _ => null
         };
+        if (operation == "modify_custom_fields")
+        {
+            var normalizedChanges = JsonNode.Parse(customFields!.Value.GetRawText())!.AsObject();
+            normalizedChanges.TryAdd("add_custom_fields", new JsonObject());
+            normalizedChanges.TryAdd("remove_custom_fields", new JsonArray());
+            parameters = normalizedChanges;
+        }
 
         var (success, bulkError) = await client.BulkEditDocumentsAsync(ids, operation, parameters).ConfigureAwait(false);
 
