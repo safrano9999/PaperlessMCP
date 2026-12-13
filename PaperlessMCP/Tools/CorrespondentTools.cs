@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using PaperlessMCP.Utils;
 using System.Text.Json;
 using ModelContextProtocol.Server;
 using PaperlessMCP.Client;
@@ -69,8 +70,8 @@ public static class CorrespondentTools
     public static async Task<string> Create(
         PaperlessClient client,
         [Description("Correspondent name")] string name,
-        [Description("Match pattern for auto-assignment")] string? match = null,
-        [Description("Matching algorithm (0=None, 1=Any, 2=All, 3=Literal, 4=Regex, 5=Fuzzy, 6=Auto)")] int? matchingAlgorithm = null)
+        [Description(MatchingDescriptions.Pattern)] string? match = null,
+        [Description(MatchingDescriptions.Algorithm)] int? matchingAlgorithm = null)
     {
         var request = new CorrespondentCreateRequest
         {
@@ -99,13 +100,13 @@ public static class CorrespondentTools
     }
 
     [McpServerTool(Name = "paperless_correspondents_update")]
-    [Description("Update an existing correspondent.")]
+    [Description("Update a shared correspondent definition. Send match and matchingAlgorithm together to change its rule; omit both to keep it.")]
     public static async Task<string> Update(
         PaperlessClient client,
         [Description("Correspondent ID")] int id,
         [Description("New name (optional)")] string? name = null,
-        [Description("Match pattern (optional)")] string? match = null,
-        [Description("Matching algorithm (optional)")] int? matchingAlgorithm = null)
+        [Description(MatchingDescriptions.Pattern)] string? match = null,
+        [Description(MatchingDescriptions.Algorithm)] int? matchingAlgorithm = null)
     {
         var request = new CorrespondentUpdateRequest
         {

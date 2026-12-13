@@ -1,0 +1,1 @@
+This Paperless-ngx server patch validates partial updates to regex matching rules and includes regression tests. Apply it to upstream commit `9cea08118e9b1f4435acc9749382afca5e2eb907` using `git am`. Upstream PR: https://github.com/paperless-ngx/paperless-ngx/pull/14108.

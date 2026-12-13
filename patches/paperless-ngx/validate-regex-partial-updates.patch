@@ -1,0 +1,120 @@
+From f61f1cc4fb0b04099984052f02f152d333f81694 Mon Sep 17 00:00:00 2001
+From: safrano9999 <240768512+safrano9999@users.noreply.github.com>
+Date: Mon, 14 Sep 2026 22:46:44 +0000
+Subject: [PATCH] Fix regex validation for partial matching rule updates
+
+---
+ src/documents/serialisers.py                  | 17 ++---
+ .../tests/test_matching_regex_validation.py   | 68 +++++++++++++++++++
+ 2 files changed, 77 insertions(+), 8 deletions(-)
+ create mode 100644 src/documents/tests/test_matching_regex_validation.py
+
+diff --git a/src/documents/serialisers.py b/src/documents/serialisers.py
+index 9cd8d187a..6e52e4e49 100644
+--- a/src/documents/serialisers.py
++++ b/src/documents/serialisers.py
+@@ -193,21 +193,22 @@ def validate(self, data):
+             raise serializers.ValidationError(
+                 {"error": "Object violates owner / name unique constraint"},
+             )
+-        return data
+-
+-    def validate_match(self, match):
+-        if (
+-            "matching_algorithm" in self.initial_data
+-            and self.initial_data["matching_algorithm"] == MatchingModel.MATCH_REGEX
++        matching_algorithm = data.get(
++            "matching_algorithm",
++            getattr(self.instance, "matching_algorithm", None),
++        )
++        if matching_algorithm == MatchingModel.MATCH_REGEX and (
++            "match" in data or "matching_algorithm" in data
+         ):
++            match = data.get("match", getattr(self.instance, "match", ""))
+             try:
+                 validate_regex_pattern(match)
+             except ValueError as e:
+                 logger.debug(f"Invalid regular expression: {e!s}")
+                 raise serializers.ValidationError(
+-                    "Invalid regular expression, see log for details.",
++                    {"match": "Invalid regular expression, see log for details."},
+                 )
+-        return match
++        return data
+ 
+ 
+ class SetPermissionsMixin:
+diff --git a/src/documents/tests/test_matching_regex_validation.py b/src/documents/tests/test_matching_regex_validation.py
+new file mode 100644
+index 000000000..6716af0da
+--- /dev/null
++++ b/src/documents/tests/test_matching_regex_validation.py
+@@ -0,0 +1,68 @@
++from django.test import SimpleTestCase
++
++from documents.models import MatchingModel
++from documents.serialisers import CorrespondentSerializer
++from documents.serialisers import DocumentTypeSerializer
++from documents.serialisers import StoragePathSerializer
++from documents.serialisers import TagSerializer
++
++
++class TestMatchingRegexValidation(SimpleTestCase):
++    serializers = (
++        CorrespondentSerializer,
++        DocumentTypeSerializer,
++        StoragePathSerializer,
++        TagSerializer,
++    )
++
++    def assert_partial_update(self, algorithm, match, data, *, valid):
++        for serializer_class in self.serializers:
++            with self.subTest(serializer=serializer_class.__name__, data=data):
++                instance = serializer_class.Meta.model(
++                    matching_algorithm=algorithm,
++                    match=match,
++                )
++                serializer = serializer_class(instance, data=data, partial=True)
++                self.assertEqual(serializer.is_valid(), valid, serializer.errors)
++                if not valid:
++                    self.assertEqual(
++                        serializer.errors,
++                        {"match": ["Invalid regular expression, see log for details."]},
++                    )
++
++    def test_invalid_pattern_only_update(self):
++        self.assert_partial_update(
++            MatchingModel.MATCH_REGEX,
++            "foobar",
++            {"match": "["},
++            valid=False,
++        )
++
++    def test_switch_to_regex_with_invalid_stored_pattern(self):
++        self.assert_partial_update(
++            MatchingModel.MATCH_LITERAL,
++            "[",
++            {"matching_algorithm": MatchingModel.MATCH_REGEX},
++            valid=False,
++        )
++
++    def test_invalid_pattern_with_string_algorithm(self):
++        self.assert_partial_update(
++            MatchingModel.MATCH_LITERAL,
++            "foobar",
++            {"matching_algorithm": str(MatchingModel.MATCH_REGEX), "match": "["},
++            valid=False,
++        )
++
++    def test_valid_partial_updates(self):
++        regex = MatchingModel.MATCH_REGEX
++        literal = MatchingModel.MATCH_LITERAL
++        for algorithm, match, data in (
++            (regex, "foobar", {"match": "[a-z]+"}),
++            (literal, "foobar", {"matching_algorithm": regex}),
++            (regex, "foobar", {"match": "[", "matching_algorithm": literal}),
++            (literal, "foobar", {"match": "["}),
++            (regex, "foobar", {"match": "[a-z]+", "matching_algorithm": regex}),
++            (regex, "[", {"is_insensitive": False}),
++        ):
++            self.assert_partial_update(algorithm, match, data, valid=True)

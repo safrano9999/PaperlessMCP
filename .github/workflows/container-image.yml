@@ -1,11 +1,19 @@
+# Source of truth: SCRIPTS/githubactions. Generated copies are overwritten.
 name: Paperless MCP container image
+run-name: "Paperless MCP [monitor:${{ inputs.monitor_id }}:true]"
 
 on:
   workflow_dispatch:
     inputs:
+      monitor_id:
+        type: string
+        default: ""
+      monitor_final:
+        type: boolean
+        default: true
       source_ref:
         description: Source branch or commit to build
-        default: release/0.5-descriptions
+        default: main
         required: true
         type: string
       image_tag:
@@ -74,12 +82,13 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: ./PaperlessMCP
-          file: ./PaperlessMCP/Dockerfile
+          file: .github/scripts/Containerfile
           platforms: linux/amd64
           pull: true
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           build-args: VERSION=${{ steps.meta.outputs.version }}
           labels: |
+            io.safrano9999.build.commit=${{ github.sha }}
             org.opencontainers.image.source=https://github.com/safrano9999/PaperlessMCP
             org.opencontainers.image.revision=${{ steps.meta.outputs.revision }}
